@@ -1,0 +1,61 @@
+# Dockerfile.hermes — Custom Hermes image (like Dockerfile.clawpro for OpenClaw)
+# Extends official hermes:local with our tools stack
+FROM hermes:local
+
+USER root
+
+# Deps manquantes dans l'image de base
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
+
+# Claude Code
+RUN curl -fsSL https://claude.ai/install.sh | bash
+ENV PATH="/root/.local/bin:${PATH}"
+
+# Claude wrapper (résout la dernière version installée)
+RUN mkdir -p /opt/data/.local/share && \
+    cp -r /root/.local/share/claude /opt/data/.local/share/ 2>/dev/null || true && \
+    cat > /usr/local/bin/claude << 'CLAUDE_WRAPPER'
+#!/bin/bash
+# Cherche dans le volume monté d'abord, puis dans l'image
+for base in /opt/data/.local/share/claude /root/.local/share/claude; do
+  LATEST=$(ls "$base/versions/" 2>/dev/null | sort -V | tail -1)
+  if [ -n "$LATEST" ]; then
+    exec "$base/versions/$LATEST" "$@"
+  fi
+done
+echo "Error: no Claude Code version found" >&2
+exit 1
+CLAUDE_WRAPPER
+RUN chmod +x /usr/local/bin/claude
+
+# claude-run wrapper (PTY pour terminal non-interactif)
+RUN cat > /usr/local/bin/claude-run << 'WRAPPER'
+#!/bin/bash
+args=""
+for arg in "$@"; do
+    args="$args $(printf '%q' "$arg")"
+done
+exec script -q -c "claude$args" /dev/null
+WRAPPER
+RUN chmod +x /usr/local/bin/claude-run
+
+# GitHub CLI (direct deb, Trixie GPG-compat)
+RUN GH_VERSION=$(curl -s https://api.github.com/repos/cli/cli/releases/latest | grep -oP '"tag_name":\s*"v\K[^"]+') \
+    && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.deb" -o /tmp/gh.deb \
+    && dpkg -i /tmp/gh.deb && rm /tmp/gh.deb
+
+# ccusage (suivi coûts Claude)
+RUN npm install -g ccusage
+
+# Fix permissions pour hermes user
+RUN chown -R hermes:hermes /opt/data/.local 2>/dev/null || true && \
+    chmod -R o+rX /opt/data/.local 2>/dev/null || true
+
+ENV PATH="/usr/local/bin:/opt/data/.local/bin:${PATH}"
+
+# --- Patches locaux (survivent aux mises à jour de l'image de base) ---
+# STT: timeout 300s + 3 retries (au lieu de 30s/0 retry hardcodés upstream)
+COPY --chown=root:root --chmod=644 docker/patches/hermes/transcription_tools.py /opt/hermes/tools/transcription_tools.py
+
+# Remettre l'entrypoint original
+ENTRYPOINT ["/opt/hermes/docker/entrypoint.sh"]
